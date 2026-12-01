@@ -322,18 +322,41 @@ const audioPut = (id, blob) => idbOp('readwrite', s => s.put(blob, id)).catch(()
 const audioDel = id => idbOp('readwrite', s => s.delete(id)).catch(() => null);
 
 /* ---------- OpenAI ---------- */
-async function api(path, body){
-  const r = await fetch('https://api.openai.com/v1/' + path, {
-    method: body ? 'POST' : 'GET',
-    headers: Object.assign({ Authorization:'Bearer ' + cfg.apiKey }, body ? { 'Content-Type':'application/json' } : {}),
-    body: body ? JSON.stringify(body) : undefined
-  });
-  if (!r.ok) {
-    let msg = r.status + ' ' + r.statusText;
-    try { msg = (await r.json()).error.message || msg; } catch {}
-    throw new Error(msg);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Resolves when the page is visible again, or after a few seconds if it is still running in the background.
+const whenAwake = () => new Promise(res => {
+  if (document.visibilityState === 'visible') return res();
+  const done = () => { document.removeEventListener('visibilitychange', check); clearTimeout(t); res(); };
+  const check = () => { if (document.visibilityState === 'visible') done(); };
+  const t = setTimeout(done, 5000);
+  document.addEventListener('visibilitychange', check);
+});
+
+// Requests that are cut off (screen lock, app switch, flaky signal) are retried instead of failing the whole story.
+async function api(path, body, read){
+  const TRIES = 8;
+  for (let attempt = 1; ; attempt++) {
+    let r;
+    try {
+      r = await fetch('https://api.openai.com/v1/' + path, {
+        method: body ? 'POST' : 'GET',
+        headers: Object.assign({ Authorization:'Bearer ' + cfg.apiKey }, body ? { 'Content-Type':'application/json' } : {}),
+        body: body ? JSON.stringify(body) : undefined
+      });
+    } catch (e) {
+      if (attempt >= TRIES) throw new Error('The connection kept dropping.');
+      await whenAwake(); await sleep(800); continue;
+    }
+    if ((r.status === 429 || r.status >= 500) && attempt < 4) { await sleep(2500 * attempt); continue; }
+    if (!r.ok) {
+      let msg = r.status + ' ' + r.statusText;
+      try { msg = (await r.json()).error.message || msg; } catch {}
+      throw new Error(msg);
+    }
+    // Reading the body can also be cut off mid-transfer, so it is retried too.
+    try { return await r[read](); }
+    catch (e) { if (attempt >= TRIES) throw new Error('The connection kept dropping.'); await whenAwake(); await sleep(800); }
   }
-  return r;
 }
 
 function briefFor(presetKey, customText){
@@ -359,8 +382,8 @@ async function writePart(story, i){
     messages.push({ role:'assistant', content: (j === 0 ? 'TITLE: ' + story.title + '\n\n' : '') + story.parts[j] });
     messages.push({ role:'user', content: cont(j + 1) });
   }
-  const r = await api('chat/completions', { model: cfg.storyModel, messages });
-  const text = ((await r.json()).choices?.[0]?.message?.content || '').trim();
+  const r = await api('chat/completions', { model: cfg.storyModel, messages }, 'json');
+  const text = (r.choices?.[0]?.message?.content || '').trim();
   if (!text) throw new Error('The model returned an empty story.');
   const clean = t => t.replace(/[*#_`]/g, '').trim();
   const m = text.match(/^\s*(?:TITLE:\s*)(.+)\n+([\s\S]+)$/i);
@@ -394,9 +417,8 @@ async function narrate(text, onProgress){
   const worker = async () => {
     while (next < chunks.length) {
       const i = next++;
-      const r = await api('audio/speech', { model:cfg.ttsModel, voice:cfg.voice, input:chunks[i],
-        instructions:cfg.voiceStyle, response_format:'mp3' });
-      parts[i] = await r.arrayBuffer();
+      parts[i] = await api('audio/speech', { model:cfg.ttsModel, voice:cfg.voice, input:chunks[i],
+        instructions:cfg.voiceStyle, response_format:'mp3' }, 'arrayBuffer');
       onProgress(++done, chunks.length);
     }
   };
@@ -405,19 +427,38 @@ async function narrate(text, onProgress){
 }
 
 /* ---------- playback ---------- */
+let silenceUrl = null;
 function silentWav(){
-  const n = 2205, b = new DataView(new ArrayBuffer(44 + n * 2));
+  if (silenceUrl) return silenceUrl;
+  const n = 22050 * 5, b = new DataView(new ArrayBuffer(44 + n * 2));
   const w = (o, s) => [...s].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
   w(0,'RIFF'); b.setUint32(4, 36 + n*2, true); w(8,'WAVEfmt '); b.setUint32(16,16,true); b.setUint16(20,1,true);
   b.setUint16(22,1,true); b.setUint32(24,22050,true); b.setUint32(28,44100,true); b.setUint16(32,2,true);
   b.setUint16(34,16,true); w(36,'data'); b.setUint32(40, n*2, true);
-  return URL.createObjectURL(new Blob([b], { type:'audio/wav' }));
+  return silenceUrl = URL.createObjectURL(new Blob([b], { type:'audio/wav' }));
 }
-// Must be called inside a tap so the later (async) play() is allowed on iOS.
+// Called inside a tap. Starts looping silence, which (1) lets the later async play() through on iOS and
+// (2) keeps the page running if the phone locks while the story is still being prepared.
 function unlockAudio(){
   if (!audio.paused) return;
-  audio.src = silentWav(); audio.play().catch(() => {});
+  if (currentId) hidePlayer();
+  audio.loop = true; audio.src = silentWav(); audio.play().catch(() => {});
 }
+function stopSilence(){ if (!currentId && audio.loop) { audio.pause(); audio.loop = false; } }
+
+/* Keep the screen awake while a story is being prepared and nothing is playing yet. */
+let wakeLock = null;
+async function updateAwake(){
+  const want = busy && (!currentId || audio.paused) && document.visibilityState === 'visible';
+  try {
+    if (want && !wakeLock && 'wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!want && wakeLock) { const w = wakeLock; wakeLock = null; await w.release(); }
+  } catch {}
+}
+document.addEventListener('visibilitychange', updateAwake);
+
 function hidePlayer(){ audio.pause(); currentId = null; waitingFor = null; $('player').classList.remove('show'); document.body.classList.remove('has-player'); }
 
 // Makes sure every part of a story is written and recorded, in order. Calls onReady(i) as each part becomes playable.
@@ -443,14 +484,14 @@ function run(story){
     else if (story.total > 1 && i < story.total - 1) setStatus('Preparing the rest in the background…');
   }).then(() => { setStatus(''); return true; })
     .catch(e => { setStatus('Something went wrong: ' + e.message + ' Tap play on the story to retry.', true); return false; })
-    .finally(() => { jobId = null; setBusy(false); renderList(); });
+    .finally(() => { jobId = null; setBusy(false); stopSilence(); renderList(); });
 }
 
 async function playPart(story, i){
   const blob = await audioGet(akey(story, i)); if (!blob) return false;
   if (currentUrl) URL.revokeObjectURL(currentUrl);
   currentUrl = URL.createObjectURL(blob); currentId = story.id; currentPart = i;
-  audio.src = currentUrl; audio.playbackRate = +cfg.rate;
+  audio.loop = false; audio.src = currentUrl; audio.playbackRate = +cfg.rate;
   const label = story.title + (story.total > 1 ? ' · part ' + (i + 1) + ' of ' + story.total : '');
   $('pTitle').textContent = label; $('seek').value = 0;
   $('player').classList.add('show'); document.body.classList.add('has-player');
@@ -494,8 +535,8 @@ function armTimer(){
   if (m) timerHandle = setTimeout(() => { audio.pause(); $('timer').value = '0'; }, m * 60000);
 }
 
-audio.addEventListener('play', () => { audio.playbackRate = +cfg.rate; syncPlayIcons(); });
-audio.addEventListener('pause', syncPlayIcons);
+audio.addEventListener('play', () => { audio.playbackRate = +cfg.rate; syncPlayIcons(); updateAwake(); });
+audio.addEventListener('pause', () => { syncPlayIcons(); updateAwake(); });
 audio.addEventListener('ended', () => { syncPlayIcons(); nextPart(); });
 audio.addEventListener('loadedmetadata', () => { audio.playbackRate = +cfg.rate; });
 audio.addEventListener('timeupdate', () => {
@@ -542,13 +583,13 @@ async function generate(){
     const first = await writePart(story, 0);
     story.title = first.title; story.parts[0] = first.text;
     stories.unshift(story); saveStories(); renderList();
-  } catch (e) { setStatus('Could not write the story: ' + e.message, true); setBusy(false); return; }
+  } catch (e) { setStatus('Could not write the story: ' + e.message, true); setBusy(false); stopSilence(); return; }
   if (autoplay) waitingFor = { id:story.id, part:0 };
   const ok = await run(story);
   if (ok && !autoplay) setStatus('"' + story.title + '" is ready in your stories.');
 }
 function setBusy(b){
-  busy = b; $('generate').disabled = b; $('generate').textContent = b ? 'Working on it…' : 'Create my story'; $('breath').hidden = !b;
+  busy = b; updateAwake(); $('generate').disabled = b; $('generate').textContent = b ? 'Working on it…' : 'Create my story'; $('breath').hidden = !b;
 }
 $('generate').onclick = generate;
 
@@ -634,7 +675,7 @@ $('loadModels').onclick = async () => {
   if (!cfg.apiKey) { btn.textContent = 'Enter your API key first'; return; }
   btn.textContent = 'Looking…';
   try {
-    const ids = (await (await api('models')).json()).data.map(m => m.id).filter(id => /sol/i.test(id)).sort().reverse();
+    const ids = (await api('models', null, 'json')).data.map(m => m.id).filter(id => /sol/i.test(id)).sort().reverse();
     $('modelList').textContent = '';
     ids.forEach(id => { const o = document.createElement('option'); o.value = id; $('modelList').append(o); });
     btn.textContent = ids.length ? 'Found: ' + ids.join(', ') : 'No Sol models visible to this key';
