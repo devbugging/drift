@@ -165,9 +165,9 @@ body.typing #player,body.in-settings #player{display:none}
   <textarea id="customPrompt" placeholder="What should the story be about? For example: a slow train ride through the Scottish Highlands in autumn" hidden></textarea>
 
   <div class="seg" id="lengthSeg" role="group" aria-label="Story length">
-    <button data-len="short">5 min</button>
-    <button data-len="medium">10 min</button>
-    <button data-len="long">20 min</button>
+    <button data-len="short">20 min</button>
+    <button data-len="medium">40 min</button>
+    <button data-len="long">75 min</button>
   </div>
 
   <button class="primary" id="generate">Create my story</button>
@@ -226,6 +226,7 @@ body.typing #player,body.in-settings #player{display:none}
       <select id="timer" aria-label="Sleep timer">
         <option value="0">Timer</option><option value="10">10 min</option>
         <option value="20">20 min</option><option value="30">30 min</option><option value="45">45 min</option>
+        <option value="60">60 min</option><option value="90">90 min</option>
       </select>
     </div>
   </div>
@@ -268,7 +269,9 @@ const PRESETS = {
   custom: { name:'My own idea', desc:'Tell me what to write about', prompt:'' }
 };
 
-const LENGTHS = { short:{words:650, label:'5 min'}, medium:{words:1300, label:'10 min'}, long:{words:2600, label:'20 min'} };
+// Long stories are written and recorded in parts of roughly 20 minutes, so listening can start after the first part.
+const LENGTHS = { short:{parts:1, words:2400, mins:20}, medium:{parts:2, words:2400, mins:40}, long:{parts:4, words:2300, mins:75} };
+const LEGACY_MINS = { short:5, medium:10, long:20 };
 
 const SYSTEM = 'You write stories for adults to listen to while falling asleep. The listener should find the story mildly, ' +
   'pleasantly interesting, enough to let go of their own thoughts, but never so gripping that it keeps them awake. Rules:\n' +
@@ -284,7 +287,10 @@ const SYSTEM = 'You write stories for adults to listen to while falling asleep. 
 let cfg = Object.assign({ apiKey:'', storyModel:'gpt-6.2-sol', ttsModel:'gpt-4o-mini-tts', voice:'onyx',
   voiceStyle:DEFAULT_STYLE, preset:'science', length:'medium', rate:'0.9' }, readJSON(LS_CFG, {}));
 let stories = readJSON(LS_STORIES, []);
-let busy = false, currentId = null, currentUrl = null, timerHandle = null;
+stories.forEach(s => { if (!s.parts) { s.parts = [s.text || '']; s.total = 1; } });
+let busy = false, jobId = null, currentId = null, currentPart = 0, waitingFor = null, currentUrl = null, timerHandle = null;
+const akey = (story, i) => i ? story.id + ':' + i : story.id;
+const fullText = s => s.parts.join('\n\n');
 const audio = $('audio');
 
 function readJSON(k, d){ try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }
@@ -330,26 +336,37 @@ async function api(path, body){
   return r;
 }
 
-async function writeStory(presetKey, customText, lengthKey){
-  const words = LENGTHS[lengthKey].words;
+function briefFor(presetKey, customText){
   const base = presetKey === 'custom'
     ? 'Write a sleep story based on this idea from the listener: ' + customText
     : PRESETS[presetKey].prompt;
   const recent = stories.filter(s => s.preset === presetKey).slice(0, 25).map(s => s.title);
-  const avoid = recent.length ? '\n\nChoose a clearly different subject and setting from these earlier stories: ' + recent.join('; ') + '.' : '';
-  const r = await api('chat/completions', {
-    model: cfg.storyModel,
-    messages: [
-      { role:'system', content:SYSTEM },
-      { role:'user', content: base + '\n\nLength: about ' + words + ' words.' + avoid }
-    ]
-  });
+  return base + (recent.length ? '\n\nChoose a clearly different subject and setting from these earlier stories: ' + recent.join('; ') + '.' : '');
+}
+
+// Writes part i of a story, feeding the earlier parts back so it continues seamlessly.
+async function writePart(story, i){
+  const N = story.total, P = story.partWords;
+  const plan = N === 1 ? '\n\nLength: about ' + P + ' words.'
+    : '\n\nThis is a long story of about ' + (N * P) + ' words, written in ' + N + ' consecutive parts of about ' + P +
+      ' words each. Write part one now, at least ' + P + ' words. Do not wrap the story up at the end of this part; it simply continues.';
+  const cont = k => 'Continue with part ' + (k + 1) + ' of ' + N + ', at least ' + P + ' words. Pick up exactly where the previous part stopped, ' +
+    'with no recap, no title and no heading.' + (k === N - 1
+      ? ' This is the final part: let it grow gradually slower and settle into stillness.'
+      : ' Do not wrap up; the story continues after this part.');
+  const messages = [{ role:'system', content:SYSTEM }, { role:'user', content: story.brief + plan }];
+  for (let j = 0; j < i; j++) {
+    messages.push({ role:'assistant', content: (j === 0 ? 'TITLE: ' + story.title + '\n\n' : '') + story.parts[j] });
+    messages.push({ role:'user', content: cont(j + 1) });
+  }
+  const r = await api('chat/completions', { model: cfg.storyModel, messages });
   const text = ((await r.json()).choices?.[0]?.message?.content || '').trim();
   if (!text) throw new Error('The model returned an empty story.');
+  const clean = t => t.replace(/[*#_`]/g, '').trim();
   const m = text.match(/^\s*(?:TITLE:\s*)(.+)\n+([\s\S]+)$/i);
+  if (i > 0) return { text: clean(m ? m[2] : text) };
   const title = (m ? m[1] : text.split('\n')[0]).replace(/[*#"]/g, '').trim().slice(0, 90);
-  const body = (m ? m[2] : text.split('\n').slice(1).join('\n') || text).replace(/[*#_`]/g, '').trim();
-  return { title, text: body };
+  return { title, text: clean(m ? m[2] : text.split('\n').slice(1).join('\n') || text) };
 }
 
 function chunkText(text, max = 1600){
@@ -370,8 +387,8 @@ function chunkText(text, max = 1600){
   return out;
 }
 
-async function narrate(story, onProgress){
-  const chunks = chunkText(story.title + '.\n\n' + story.text);
+async function narrate(text, onProgress){
+  const chunks = chunkText(text);
   const parts = new Array(chunks.length); let next = 0, done = 0;
   onProgress(0, chunks.length);
   const worker = async () => {
@@ -383,7 +400,7 @@ async function narrate(story, onProgress){
       onProgress(++done, chunks.length);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(3, chunks.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, worker));
   return new Blob(parts, { type:'audio/mpeg' });
 }
 
@@ -401,36 +418,74 @@ function unlockAudio(){
   if (!audio.paused) return;
   audio.src = silentWav(); audio.play().catch(() => {});
 }
-function hidePlayer(){ audio.pause(); currentId = null; $('player').classList.remove('show'); document.body.classList.remove('has-player'); }
+function hidePlayer(){ audio.pause(); currentId = null; waitingFor = null; $('player').classList.remove('show'); document.body.classList.remove('has-player'); }
 
-async function playStory(id){
-  const story = stories.find(s => s.id === id); if (!story) return;
-  if (currentId === id && audio.src && !audio.ended) { audio.paused ? audio.play() : audio.pause(); return; }
-  if (busy) return;
-  if (!cfg.apiKey && !(await audioGet(id))) { openSettings(); return; }
-  unlockAudio();
-  let blob = await audioGet(id);
-  if (!blob) {
-    setBusy(true);
-    try {
-      blob = await narrate(story, (d, n) => setStatus('Recording the narration… ' + d + ' of ' + n));
-      await audioPut(id, blob); setStatus('');
-    } catch (e) { setStatus('Narration failed: ' + e.message, true); setBusy(false); return; }
-    setBusy(false);
+// Makes sure every part of a story is written and recorded, in order. Calls onReady(i) as each part becomes playable.
+async function produce(story, onReady){
+  const of = i => story.total > 1 ? ' part ' + (i + 1) + ' of ' + story.total : '';
+  for (let i = 0; i < story.total; i++) {
+    if (story.parts[i] == null) {
+      setStatus('Writing' + (of(i) || ' your story') + '…');
+      story.parts[i] = (await writePart(story, i)).text; saveStories(); renderList();
+    }
+    if (!(await audioGet(akey(story, i)))) {
+      const blob = await narrate((i === 0 ? story.title + '.\n\n' : '') + story.parts[i],
+        (d, n) => setStatus('Recording' + (of(i) || ' the narration') + '… ' + d + ' of ' + n));
+      await audioPut(akey(story, i), blob);
+    }
+    onReady(i);
   }
-  startAudio(story, blob);
+}
+function run(story){
+  setBusy(true); jobId = story.id;
+  return produce(story, i => {
+    if (waitingFor && waitingFor.id === story.id && waitingFor.part === i) { waitingFor = null; playPart(story, i); }
+    else if (story.total > 1 && i < story.total - 1) setStatus('Preparing the rest in the background…');
+  }).then(() => { setStatus(''); return true; })
+    .catch(e => { setStatus('Something went wrong: ' + e.message + ' Tap play on the story to retry.', true); return false; })
+    .finally(() => { jobId = null; setBusy(false); renderList(); });
 }
 
-function startAudio(story, blob){
+async function playPart(story, i){
+  const blob = await audioGet(akey(story, i)); if (!blob) return false;
   if (currentUrl) URL.revokeObjectURL(currentUrl);
-  currentUrl = URL.createObjectURL(blob); currentId = story.id;
+  currentUrl = URL.createObjectURL(blob); currentId = story.id; currentPart = i;
   audio.src = currentUrl; audio.playbackRate = +cfg.rate;
-  $('pTitle').textContent = story.title; $('player').classList.add('show'); document.body.classList.add('has-player');
+  const label = story.title + (story.total > 1 ? ' · part ' + (i + 1) + ' of ' + story.total : '');
+  $('pTitle').textContent = label; $('seek').value = 0;
+  $('player').classList.add('show'); document.body.classList.add('has-player');
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title:story.title, artist:'Drift', album:PRESETS[story.preset]?.name || 'Sleep story' });
+    navigator.mediaSession.metadata = new MediaMetadata({ title:label, artist:'Drift', album:PRESETS[story.preset]?.name || 'Sleep story' });
   }
   audio.play().catch(() => setStatus('Ready. Tap play to listen.'));
   renderList();
+  return true;
+}
+
+async function playStory(id){
+  const story = stories.find(s => s.id === id); if (!story) return;
+  if (currentId === id && audio.src && !(audio.ended && currentPart === story.total - 1)) { audio.paused ? audio.play() : audio.pause(); return; }
+  unlockAudio();
+  const complete = story.parts.length === story.total && story.parts.every(p => p != null);
+  if (await playPart(story, 0)) {
+    // Finish any missing later parts in the background while the first one plays.
+    if (!busy && cfg.apiKey && (!complete || !(await audioGet(akey(story, story.total - 1))))) run(story);
+    return;
+  }
+  if (busy) { setStatus('Still working on another story. Try again in a moment.'); return; }
+  if (!cfg.apiKey) { openSettings(); return; }
+  waitingFor = { id, part:0 };
+  run(story);
+}
+
+async function nextPart(){
+  const story = stories.find(s => s.id === currentId);
+  if (!story || currentPart + 1 >= story.total) return;
+  const i = currentPart + 1;
+  if (await playPart(story, i)) return;
+  waitingFor = { id:story.id, part:i };
+  if (busy && jobId === story.id) setStatus('The next part is almost ready…');
+  else if (!busy && cfg.apiKey) run(story);
 }
 
 function armTimer(){
@@ -441,7 +496,7 @@ function armTimer(){
 
 audio.addEventListener('play', () => { audio.playbackRate = +cfg.rate; syncPlayIcons(); });
 audio.addEventListener('pause', syncPlayIcons);
-audio.addEventListener('ended', syncPlayIcons);
+audio.addEventListener('ended', () => { syncPlayIcons(); nextPart(); });
 audio.addEventListener('loadedmetadata', () => { audio.playbackRate = +cfg.rate; });
 audio.addEventListener('timeupdate', () => {
   if (!currentId) return;
@@ -450,7 +505,7 @@ audio.addEventListener('timeupdate', () => {
   if (isFinite(d) && d > 0 && !$('seek').matches(':active')) $('seek').value = Math.round(audio.currentTime / d * 1000);
 });
 $('seek').addEventListener('change', e => { if (isFinite(audio.duration)) audio.currentTime = e.target.value / 1000 * audio.duration; });
-$('pPlay').onclick = () => { if (!currentId) return; if (audio.ended) audio.currentTime = 0; audio.paused ? audio.play() : audio.pause(); };
+$('pPlay').onclick = () => { if (!currentId) return; if (audio.ended) { const s = stories.find(x => x.id === currentId); if (s) playPart(s, 0); return; } audio.paused ? audio.play() : audio.pause(); };
 $('back').onclick = () => { audio.currentTime = Math.max(0, audio.currentTime - 15); };
 $('fwd').onclick = () => { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 15); };
 $('rate').onchange = e => { cfg.rate = e.target.value; audio.playbackRate = +cfg.rate; saveCfg(); };
@@ -478,21 +533,19 @@ async function generate(){
   const autoplay = audio.paused || audio.ended || !currentId;
   if (autoplay) unlockAudio();
   setBusy(true);
-  let story;
+  const L = LENGTHS[cfg.length];
+  const story = { id:'s' + Date.now().toString(36), title:'', parts:[], total:L.parts, partWords:L.words, mins:L.mins,
+    brief:briefFor(cfg.preset, custom), preset:cfg.preset, length:cfg.length,
+    prompt: cfg.preset === 'custom' ? custom : '', created:Date.now() };
   try {
-    setStatus('Writing your story…');
-    const { title, text } = await writeStory(cfg.preset, custom, cfg.length);
-    story = { id:'s' + Date.now().toString(36), title, text, preset:cfg.preset, length:cfg.length,
-      prompt: cfg.preset === 'custom' ? custom : '', created:Date.now() };
+    setStatus('Writing' + (L.parts > 1 ? ' part 1 of ' + L.parts : ' your story') + '…');
+    const first = await writePart(story, 0);
+    story.title = first.title; story.parts[0] = first.text;
     stories.unshift(story); saveStories(); renderList();
   } catch (e) { setStatus('Could not write the story: ' + e.message, true); setBusy(false); return; }
-  try {
-    const blob = await narrate(story, (d, n) => setStatus('Recording the narration… ' + d + ' of ' + n));
-    await audioPut(story.id, blob);
-    setStatus('');
-    if (autoplay) startAudio(story, blob); else setStatus('"' + story.title + '" is ready in your stories.');
-  } catch (e) { setStatus('Story saved, but narration failed: ' + e.message + ' Tap play on it to retry.', true); }
-  setBusy(false);
+  if (autoplay) waitingFor = { id:story.id, part:0 };
+  const ok = await run(story);
+  if (ok && !autoplay) setStatus('"' + story.title + '" is ready in your stories.');
 }
 function setBusy(b){
   busy = b; $('generate').disabled = b; $('generate').textContent = b ? 'Working on it…' : 'Create my story'; $('breath').hidden = !b;
@@ -530,22 +583,26 @@ function renderList(){
     const info = document.createElement('button'); info.className = 'story-info';
     const t = document.createElement('b'); t.textContent = s.title;
     const meta = document.createElement('span');
-    meta.textContent = [PRESETS[s.preset]?.name, LENGTHS[s.length]?.label, new Date(s.created).toLocaleDateString(undefined, { month:'short', day:'numeric' })].filter(Boolean).join(' · ');
+    const mins = s.mins || LEGACY_MINS[s.length];
+    meta.textContent = [PRESETS[s.preset]?.name, mins && mins + ' min', new Date(s.created).toLocaleDateString(undefined, { month:'short', day:'numeric' })].filter(Boolean).join(' · ');
     info.append(t, meta);
     const chev = document.createElement('button'); chev.className = 'chev'; chev.textContent = '›'; chev.setAttribute('aria-label', 'Show story text');
     info.onclick = chev.onclick = () => el.classList.toggle('open');
     head.append(play, info, chev);
     const body = document.createElement('div'); body.className = 'story-body';
     if (s.prompt) { const p = document.createElement('p'); p.className = 'prompt'; p.textContent = 'Your idea: ' + s.prompt; body.append(p); }
-    for (const para of s.text.split(/\n\s*\n/)) { const p = document.createElement('p'); p.textContent = para; body.append(p); }
+    for (const para of fullText(s).split(/\n\s*\n/)) { const p = document.createElement('p'); p.textContent = para; body.append(p); }
     const acts = document.createElement('div'); acts.className = 'story-actions';
     const re = document.createElement('button'); re.textContent = 'Record again';
-    re.onclick = async () => { if (busy) return; if (currentId === s.id) hidePlayer(); await audioDel(s.id); playStory(s.id); };
+    re.onclick = async () => { if (busy) return; if (currentId === s.id) hidePlayer(); for (let i = 0; i < s.total; i++) await audioDel(akey(s, i)); playStory(s.id); };
     const del = document.createElement('button'); del.className = 'del'; del.textContent = 'Delete';
     del.onclick = async () => {
+      if (jobId === s.id) { setStatus('This story is still being prepared.'); return; }
       if (!confirm('Delete "' + s.title + '"?')) return;
       if (currentId === s.id) hidePlayer();
-      stories = stories.filter(x => x.id !== s.id); saveStories(); await audioDel(s.id); renderList();
+      stories = stories.filter(x => x.id !== s.id); saveStories();
+      for (let i = 0; i < s.total; i++) await audioDel(akey(s, i));
+      renderList();
     };
     acts.append(re, del); body.append(acts);
     el.append(head, body); list.append(el);
