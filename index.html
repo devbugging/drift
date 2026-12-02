@@ -288,8 +288,12 @@ const SYSTEM = 'You write stories for adults to listen to while falling asleep. 
   'Output format: the first line is "TITLE: " followed by a short, calm title. Then a blank line, then the story.';
 
 /* ---------- state ---------- */
+// Pasted keys often carry line breaks, spaces or invisible characters, which make the browser refuse to send the request at all.
+const cleanKey = k => (k || '').replace(/[^\x21-\x7E]/g, '');
+const keyProblem = k => !k ? 'Enter your API key first.' : !/^sk-[A-Za-z0-9_-]{20,}$/.test(k) ? 'That does not look like an OpenAI key. It should start with "sk-" and contain only letters, digits, dashes and underscores.' : '';
 let cfg = Object.assign({ apiKey:'', storyModel:'gpt-6.2-sol', ttsModel:'gpt-4o-mini-tts', voice:'onyx',
   voiceStyle:DEFAULT_STYLE, preset:'science', length:'medium', rate:'0.9' }, readJSON(LS_CFG, {}));
+cfg.apiKey = cleanKey(cfg.apiKey);
 let stories = readJSON(LS_STORIES, []);
 stories.forEach(s => { if (!s.parts) { s.parts = [s.text || '']; s.total = 1; } });
 let busy = false, jobId = null, currentId = null, currentPart = 0, waitingFor = null, currentUrl = null, timerHandle = null;
@@ -741,14 +745,14 @@ function openSettings(){
 $('openSettings').onclick = openSettings;
 $('closeSettings').onclick = () => showSettings(false);
 $('saveSettings').onclick = () => {
-  cfg.apiKey = $('apiKey').value.trim();
+  cfg.apiKey = cleanKey($('apiKey').value);
   cfg.storyModel = $('storyModel').value.trim() || 'gpt-6.2-sol'; cfg.noEffort = false; cfg.endpoint = '';
   cfg.ttsModel = $('ttsModel').value.trim() || 'gpt-4o-mini-tts';
   cfg.voice = $('voice').value; cfg.voiceStyle = $('voiceStyle').value.trim() || DEFAULT_STYLE;
-  saveCfg(); showSettings(false); setStatus(cfg.apiKey ? '' : 'Add your OpenAI API key in settings to begin.');
+  saveCfg(); showSettings(false); setStatus(keyProblem(cfg.apiKey) ? (cfg.apiKey ? keyProblem(cfg.apiKey) : 'Add your OpenAI API key in settings to begin.') : '', !!cfg.apiKey && !!keyProblem(cfg.apiKey));
 };
 $('loadModels').onclick = async () => {
-  const btn = $('loadModels'); cfg.apiKey = $('apiKey').value.trim() || cfg.apiKey;
+  const btn = $('loadModels'); cfg.apiKey = cleanKey($('apiKey').value) || cfg.apiKey;
   if (!cfg.apiKey) { btn.textContent = 'Enter your API key first'; return; }
   btn.textContent = 'Looking…';
   try {
@@ -760,10 +764,11 @@ $('loadModels').onclick = async () => {
 };
 
 $('runTest').onclick = async () => {
-  cfg.apiKey = $('apiKey').value.trim() || cfg.apiKey;
+  cfg.apiKey = cleanKey($('apiKey').value) || cfg.apiKey;
   cfg.storyModel = $('storyModel').value.trim() || cfg.storyModel; cfg.ttsModel = $('ttsModel').value.trim() || cfg.ttsModel;
   const out = $('testOut'); out.textContent = '';
-  if (!cfg.apiKey) { out.textContent = 'Enter your API key first.'; return; }
+  if (keyProblem(cfg.apiKey)) { out.textContent = keyProblem(cfg.apiKey); return; }
+  saveCfg();
   const say = [{ role:'user', content:'Reply with the single word: ok' }];
   const H = { Authorization:'Bearer ' + cfg.apiKey, 'Content-Type':'application/json' };
   const post = async (path, body) => {
