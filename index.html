@@ -334,7 +334,7 @@ const whenAwake = () => new Promise(res => {
 
 // Requests that are cut off (screen lock, app switch, flaky signal) are retried instead of failing the whole story.
 async function api(path, body, read){
-  const TRIES = 8;
+  const TRIES = 5;
   for (let attempt = 1; ; attempt++) {
     let r;
     try {
@@ -344,7 +344,7 @@ async function api(path, body, read){
         body: body ? JSON.stringify(body) : undefined
       });
     } catch (e) {
-      if (attempt >= TRIES) throw new Error('The connection kept dropping.');
+      if (attempt >= TRIES) throw new Error('The connection kept dropping (' + e.message + ').');
       await whenAwake(); await sleep(800); continue;
     }
     if ((r.status === 429 || r.status >= 500) && attempt < 4) { await sleep(2500 * attempt); continue; }
@@ -356,6 +356,52 @@ async function api(path, body, read){
     // Reading the body can also be cut off mid-transfer, so it is retried too.
     try { return await r[read](); }
     catch (e) { if (attempt >= TRIES) throw new Error('The connection kept dropping.'); await whenAwake(); await sleep(800); }
+  }
+}
+
+// Story text is streamed. A long story takes minutes to write, and phone browsers abort a request that stays
+// silent for about a minute, so waiting for one big response fails. Streaming keeps data flowing the whole time.
+async function chatOnce(messages, onText){
+  const body = { model:cfg.storyModel, messages, stream:true };
+  if (!cfg.noEffort) body.reasoning_effort = 'low';
+  const r = await fetch('https://api.openai.com/v1/chat/completions', { method:'POST',
+    headers:{ Authorization:'Bearer ' + cfg.apiKey, 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  if (!r.ok) {
+    let msg = r.status + ' ' + r.statusText;
+    try { msg = (await r.json()).error.message || msg; } catch {}
+    if (r.status === 400 && /reasoning/i.test(msg) && !cfg.noEffort) { cfg.noEffort = true; saveCfg(); return chatOnce(messages, onText); }
+    const err = new Error(msg); err.fatal = !(r.status === 429 || r.status >= 500); throw err;
+  }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = '', text = '', finished = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream:true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const d = line.slice(5).trim();
+      if (d === '[DONE]') { finished = true; continue; }
+      let j; try { j = JSON.parse(d); } catch { continue; }
+      if (j.error) { const err = new Error(j.error.message || 'The model reported an error.'); err.fatal = true; throw err; }
+      const ch = j.choices && j.choices[0];
+      if (ch && ch.delta && ch.delta.content) { text += ch.delta.content; onText && onText(text); }
+      if (ch && ch.finish_reason) finished = true;
+    }
+  }
+  if (!finished) throw new Error('the response was cut off');
+  return text;
+}
+async function chat(messages, onText){
+  for (let attempt = 1; ; attempt++) {
+    try { return await chatOnce(messages, onText); }
+    catch (e) {
+      if (e.fatal) throw e;
+      if (attempt >= 4) throw new Error('The connection kept dropping (' + e.message + ').');
+      await whenAwake(); await sleep(1500);
+    }
   }
 }
 
@@ -382,8 +428,12 @@ async function writePart(story, i){
     messages.push({ role:'assistant', content: (j === 0 ? 'TITLE: ' + story.title + '\n\n' : '') + story.parts[j] });
     messages.push({ role:'user', content: cont(j + 1) });
   }
-  const r = await api('chat/completions', { model: cfg.storyModel, messages }, 'json');
-  const text = (r.choices?.[0]?.message?.content || '').trim();
+  const label = 'Writing' + (N > 1 ? ' part ' + (i + 1) + ' of ' + N : ' your story') + '… ';
+  let shown = 0;
+  const text = (await chat(messages, t => {
+    const now = Date.now(); if (now - shown < 700) return; shown = now;
+    setStatus(label + t.split(/\s+/).length.toLocaleString() + ' words');
+  })).trim();
   if (!text) throw new Error('The model returned an empty story.');
   const clean = t => t.replace(/[*#_`]/g, '').trim();
   const m = text.match(/^\s*(?:TITLE:\s*)(.+)\n+([\s\S]+)$/i);
@@ -665,7 +715,7 @@ $('openSettings').onclick = openSettings;
 $('closeSettings').onclick = () => showSettings(false);
 $('saveSettings').onclick = () => {
   cfg.apiKey = $('apiKey').value.trim();
-  cfg.storyModel = $('storyModel').value.trim() || 'gpt-6.2-sol';
+  cfg.storyModel = $('storyModel').value.trim() || 'gpt-6.2-sol'; cfg.noEffort = false;
   cfg.ttsModel = $('ttsModel').value.trim() || 'gpt-4o-mini-tts';
   cfg.voice = $('voice').value; cfg.voiceStyle = $('voiceStyle').value.trim() || DEFAULT_STYLE;
   saveCfg(); showSettings(false); setStatus(cfg.apiKey ? '' : 'Add your OpenAI API key in settings to begin.');
